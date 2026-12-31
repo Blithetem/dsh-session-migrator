@@ -3,16 +3,27 @@ import { scanCodex, parseCodexSessionFile } from './codex-parser.js';
 import { scanClaude, parseClaudeSessionFile } from './claude-parser.js';
 import { buildDshSessionSeed } from './dsh-converter.js';
 import { inspectDirectory, normalizePathKey, SESSION_FORMAT_VERSION } from './common.js';
-import { loadMigratorState, makeImportKey, saveMigratorState } from './state.js';
+import { loadMigratorState, makeImportKey, resolveStateFilePath, saveMigratorState } from './state.js';
+
+function sessionExistsInInstance(workspaceRegistry, dshSessionId) {
+  if (!dshSessionId) return false;
+  if (!workspaceRegistry) return true;
+  try {
+    return Boolean(workspaceRegistry.resolveBySession(dshSessionId));
+  } catch {
+    return false;
+  }
+}
 
 export async function scanAllSources(options = {}) {
-  const { workspaceRegistry, statePath, codexDir, claudeDir, sources } = options;
+  const { workspaceRegistry, stateScopeKey, statePath: explicitStatePath, codexDir, claudeDir, sources } = options;
+  const statePath = explicitStatePath || resolveStateFilePath(stateScopeKey);
   const wantSources = Array.isArray(sources) && sources.length > 0 ? sources : ['codex', 'claude'];
 
   const [codexRes, claudeRes, state] = await Promise.all([
     wantSources.includes('codex') ? scanCodex(codexDir) : Promise.resolve({ source: 'codex', workspaces: [] }),
     wantSources.includes('claude') ? scanClaude(claudeDir) : Promise.resolve({ source: 'claude', workspaces: [] }),
-    loadMigratorState(statePath),
+    loadMigratorState(statePath, workspaceRegistry),
   ]);
 
   const existingByMainDir = new Map();
@@ -31,7 +42,8 @@ export async function scanAllSources(options = {}) {
     const matched = ws.dirExists ? existingByMainDir.get(normalizePathKey(ws.primaryPath)) || null : null;
     const sessions = ws.sessions.map((s) => {
       const key = makeImportKey(s.source, s.sourceSessionId);
-      const rec = state.imported[key] || null;
+      const rawRec = state.imported[key] || null;
+      const rec = rawRec && sessionExistsInInstance(workspaceRegistry, rawRec.dshSessionId) ? rawRec : null;
       return {
         ...s,
         importKey: key,
@@ -108,7 +120,8 @@ async function ensureWorkspaceWithLinkedDirs(workspaceRegistry, wsItem, logger) 
 }
 
 export async function runMigration(deps, request = {}) {
-  const { workspaceRegistry, sessionData, agents, attachments, logger, statePath } = deps;
+  const { workspaceRegistry, sessionData, agents, attachments, logger, stateScopeKey, statePath: explicitStatePath } = deps;
+  const statePath = explicitStatePath || resolveStateFilePath(stateScopeKey);
   const {
     items = [],
     skipAlreadyImported = true,
@@ -117,8 +130,8 @@ export async function runMigration(deps, request = {}) {
     signal,
   } = request;
 
-  const scan = await scanAllSources({ workspaceRegistry, statePath, codexDir, claudeDir });
-  const state = await loadMigratorState(statePath);
+  const scan = await scanAllSources({ workspaceRegistry, stateScopeKey, statePath, codexDir, claudeDir });
+  const state = await loadMigratorState(statePath, workspaceRegistry);
 
   // Build lookup of requested sessions; if items is empty, migrate all pending sessions in existing dirs
   const wantedKeys = new Set(
@@ -155,7 +168,8 @@ export async function runMigration(deps, request = {}) {
 
     const toImport = [];
     for (const s of selectedSessions) {
-      if (skipAlreadyImported && state.imported[s.importKey]) {
+      const existingRec = state.imported[s.importKey];
+      if (skipAlreadyImported && existingRec && sessionExistsInInstance(workspaceRegistry, existingRec.dshSessionId)) {
         results.skipped.push({
           importKey: s.importKey,
           source: s.source,

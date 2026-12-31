@@ -19,17 +19,31 @@ function jsonResponse(body, status = 200) {
 export function apply(ctx, config = {}) {
   let activeMigration = null;
 
+  const getStateScopeKey = () => {
+    const sp = ctx.get('sessionPersistence');
+    if (sp && typeof sp.persistenceId === 'string' && sp.persistenceId) {
+      return `persistence:${sp.persistenceId}`;
+    }
+    const wsList = ctx.workspaceRegistry.list();
+    if (wsList.length > 0) {
+      return `ws:${wsList.map((w) => w.id).sort()[0]}`;
+    }
+    return `cwd:${process.cwd()}`;
+  };
+
   const getDeps = () => ({
     workspaceRegistry: ctx.workspaceRegistry,
     sessionData: ctx.sessionData,
     agents: ctx.agents,
     attachments: ctx.get('attachments'),
     logger: ctx.logger,
+    stateScopeKey: getStateScopeKey(),
   });
 
   const doScan = async (params = {}) => {
     return scanAllSources({
       workspaceRegistry: ctx.workspaceRegistry,
+      stateScopeKey: getStateScopeKey(),
       sources: params.sources,
       codexDir: config.codexDir,
       claudeDir: config.claudeDir,
