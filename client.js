@@ -227,6 +227,37 @@ window.__ModuleLoader__.load({
         });
       };
 
+      const selectableKeysInView = useMemo(() => {
+        const keys = [];
+        for (const ws of filteredWorkspaces) {
+          if (!ws.dirExists) continue;
+          for (const s of ws.sessions || []) {
+            if (!s.alreadyImported) keys.push(s.importKey);
+          }
+        }
+        return keys;
+      }, [filteredWorkspaces]);
+
+      const handleSelectAll = () => {
+        setSelectedKeys((prev) => {
+          const next = new Set(prev);
+          for (const k of selectableKeysInView) next.add(k);
+          return next;
+        });
+      };
+
+      const handleClearAll = () => {
+        if (filterSource === 'all') {
+          setSelectedKeys(new Set());
+          return;
+        }
+        setSelectedKeys((prev) => {
+          const next = new Set(prev);
+          for (const k of selectableKeysInView) next.delete(k);
+          return next;
+        });
+      };
+
       const handleMigrate = async () => {
         if (selectedKeys.size === 0 || migrating) return;
         setMigrating(true);
@@ -358,8 +389,38 @@ window.__ModuleLoader__.load({
               tabBtn('codex', 'Codex'),
               tabBtn('claude', 'Claude Code')
             ),
-            h('div', { style: { display: 'flex', gap: '10px', alignItems: 'center', fontSize: '12px', color: 'var(--dsw-alias-label-secondary, #6b7280)' } },
+            h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap', fontSize: '12px', color: 'var(--dsw-alias-label-secondary, #6b7280)' } },
               scanData && h('span', null, `共 ${scanData.summary.workspaceCount} 个工作区 · ${scanData.summary.totalSessions} 条会话（待迁移 ${scanData.summary.pendingSessions}）`),
+              h('button', {
+                type: 'button',
+                disabled: loading || migrating || selectableKeysInView.length === 0,
+                onClick: handleSelectAll,
+                style: {
+                  padding: '5px 10px',
+                  borderRadius: '8px',
+                  border: '1px solid var(--dsw-alias-border-l2, #d1d5db)',
+                  background: 'transparent',
+                  color: 'var(--dsw-alias-label-primary, inherit)',
+                  fontSize: '12px',
+                  cursor: loading || migrating || selectableKeysInView.length === 0 ? 'not-allowed' : 'pointer',
+                  opacity: selectableKeysInView.length === 0 ? 0.5 : 1,
+                },
+              }, '全选所有'),
+              h('button', {
+                type: 'button',
+                disabled: loading || migrating || selectedKeys.size === 0,
+                onClick: handleClearAll,
+                style: {
+                  padding: '5px 10px',
+                  borderRadius: '8px',
+                  border: '1px solid var(--dsw-alias-border-l2, #d1d5db)',
+                  background: 'transparent',
+                  color: 'var(--dsw-alias-label-primary, inherit)',
+                  fontSize: '12px',
+                  cursor: loading || migrating || selectedKeys.size === 0 ? 'not-allowed' : 'pointer',
+                  opacity: selectedKeys.size === 0 ? 0.5 : 1,
+                },
+              }, '取消全选'),
               h('button', {
                 type: 'button',
                 disabled: loading || migrating,
