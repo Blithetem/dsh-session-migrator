@@ -351,7 +351,10 @@ window.__ModuleLoader__.load({
             },
           },
             h('div', null,
-              h('div', { style: { fontSize: '16px', fontWeight: 600 } }, 'Codex / Claude 会话与工作区迁移'),
+              h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
+                h('span', { style: { fontSize: '16px', fontWeight: 600 } }, 'Codex / Claude 会话与工作区迁移'),
+                h('span', { style: { fontSize: '11px', fontWeight: 500, padding: '1px 6px', borderRadius: '999px', background: 'var(--dsw-alias-bg-layer-2, rgba(0,0,0,0.06))', color: 'var(--dsw-alias-label-secondary, #6b7280)' } }, 'v1.0.8')
+              ),
               h('div', { style: { fontSize: '12px', color: 'var(--dsw-alias-label-secondary, #6b7280)', marginTop: '3px' } },
                 '严格只读源目录；保留工作区及关联目录；缺失目录默认跳过并保留原会话。')
             ),
