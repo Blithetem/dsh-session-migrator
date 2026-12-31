@@ -311,17 +311,14 @@ export async function parseCodexSessionFile(filePath, opts = {}) {
 }
 
 export async function scanCodex(codexDir = defaultCodexDir()) {
-  const [{ localProjects, assignments, rootHints }, indexMap, activeFiles, archivedFiles] = await Promise.all([
+  const [{ localProjects, assignments, rootHints }, indexMap, activeFiles] = await Promise.all([
     readCodexGlobalState(codexDir),
     readCodexSessionIndex(codexDir),
     collectJsonlFiles(join(codexDir, 'sessions')),
-    collectJsonlFiles(join(codexDir, 'archived_sessions')),
   ]);
 
-  const allFiles = [
-    ...activeFiles.map((filePath) => ({ filePath, archived: false })),
-    ...archivedFiles.map((filePath) => ({ filePath, archived: true })),
-  ];
+  // Skip Codex archived_sessions; only scan active sessions
+  const allFiles = activeFiles.map((filePath) => ({ filePath, archived: false }));
 
   const workspacesByKey = new Map();
 
