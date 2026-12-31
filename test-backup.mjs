@@ -28,7 +28,7 @@ function fixture() {
       },
       async create(header, { seed }) {
         assert.ok(seed.every((row) => row.type !== receipt.type || row.data.sessionId === header.id));
-        restored.push({ header, seed });
+        restored.push({ header, seed, inheritedEventCount: arguments[1]?.inheritedEventCount });
       },
     },
     agents: { createFromData: async () => ({ dispose: async () => {} }) },
@@ -57,6 +57,8 @@ test('the default listing skips archived logs, and export excludes them even whe
 
 test('leaving a DSH export scan stops reads of remaining sessions', async () => {
   const { deps, opened } = fixture();
+  const manyIds = Array.from({ length: 20 }, (_, i) => `sess-${i}`);
+  deps.workspaceRegistry.list = () => [{ ...workspace, sessionIds: manyIds }];
   const controller = new AbortController();
   const open = deps.sessionData.open;
   deps.sessionData.open = async (id, options) => {
@@ -66,7 +68,63 @@ test('leaving a DSH export scan stops reads of remaining sessions', async () => 
     return data;
   };
   await assert.rejects(listDshWorkspacesAndSessions({ ...deps, signal: controller.signal }), { name: 'AbortError' });
-  assert.deepEqual(opened, ['current']);
+  assert.ok(opened.length > 0 && opened.length < manyIds.length, `expected abort to stop remaining reads, opened=${opened.length}`);
+});
+
+test('import uses direct flush+close fast path without spinning up agents when supported', async () => {
+  const { deps, restored, attached } = fixture();
+  let flushed = 0;
+  let closed = 0;
+  let agentCreated = 0;
+  deps.sessionData.create = async (header, { seed }) => {
+    restored.push({ header, seed });
+    return {
+      flush: async () => { flushed++; },
+      close: async () => { closed++; },
+    };
+  };
+  deps.agents.createFromData = async () => {
+    agentCreated++;
+    return { dispose: async () => {} };
+  };
+  const payload = {
+    format: DSH_BACKUP_FORMAT, version: 1,
+    workspaces: [{ id: 'w1', primaryPath: process.cwd() }],
+    sessions: [{ id: 's1', workspaceId: 'w1', header: { version: 4 }, events: [event, later] }],
+  };
+  const result = await importDshBackup(deps, payload);
+  assert.equal(result.summary.importedCount, 1);
+  assert.equal(flushed, 1);
+  assert.equal(closed, 1);
+  assert.equal(agentCreated, 0);
+  assert.equal(attached.length, 1);
+});
+
+test('import preserves isSeeded and computes inheritedEventCount from final inherited end-seed marker', async () => {
+  const { deps, restored } = fixture();
+  const seededEvents = [
+    { type: 'user/message', seq: 0, time: 1, data: { content: [{ type: 'text', text: 'seed' }] } },
+    { type: 'session/end-seed', seq: 1, time: 2, data: {} },
+    { type: 'user/message', seq: 2, time: 3, data: { content: [{ type: 'text', text: 'forked' }] } },
+    { type: 'session/end-seed', seq: 3, time: 4, data: { inherited: true } },
+    { type: 'session/title', seq: 4, time: 5, data: { title: 'Forked Session', messageSeqs: [], source: { kind: 'user' } } },
+  ];
+  const payload = {
+    format: DSH_BACKUP_FORMAT, version: 1,
+    workspaces: [{ id: 'w1', primaryPath: process.cwd() }],
+    sessions: [{
+      id: 's-seeded',
+      workspaceId: 'w1',
+      header: { version: 4, isSeeded: true, delegationDepth: 0, agentPreset: 'ptc' },
+      events: seededEvents,
+    }],
+  };
+  const result = await importDshBackup(deps, payload);
+  assert.equal(result.summary.importedCount, 1);
+  assert.equal(restored[0].header.isSeeded, true);
+  assert.equal(restored[0].header.delegationDepth, 0);
+  assert.equal(restored[0].header.agentPreset, 'ptc');
+  assert.equal(restored[0].inheritedEventCount, 3);
 });
 
 test('restore keeps source delivery receipts inert without changing event positions or the backup', async () => {

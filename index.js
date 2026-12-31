@@ -190,7 +190,7 @@ export function apply(ctx, config = {}) {
           const compress = params.compress !== false;
           const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15);
           if (compress) {
-            const gz = await compressBackup(rawJson);
+            const gz = await compressBackup(rawJson, { level: 1 });
             return new Response(gz, {
               status: 200,
               headers: {

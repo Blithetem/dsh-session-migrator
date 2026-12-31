@@ -3,6 +3,36 @@ import { inspectDirectory, normalizePathKey, SESSION_FORMAT_VERSION } from './co
 
 export const DSH_BACKUP_FORMAT = 'dsh-workspace-session-backup';
 export const DSH_BACKUP_VERSION = 1;
+const DEFAULT_READ_CONCURRENCY = 6;
+const DEFAULT_ATTACHMENT_CONCURRENCY = 8;
+const DEFAULT_IMPORT_CONCURRENCY = 4;
+
+async function runWithConcurrency(items, limit, worker, signal) {
+  if (!items.length) return [];
+  const concurrency = Math.max(1, Math.min(limit, items.length));
+  const results = new Array(items.length);
+  let nextIndex = 0;
+  let firstError = null;
+
+  async function runWorker() {
+    while (firstError === null) {
+      if (signal?.aborted) {
+        signal.throwIfAborted();
+      }
+      const idx = nextIndex++;
+      if (idx >= items.length) return;
+      try {
+        results[idx] = await worker(items[idx], idx);
+      } catch (err) {
+        if (firstError === null) firstError = err;
+        throw err;
+      }
+    }
+  }
+
+  await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
+  return results;
+}
 
 function extractSessionTitle(events, fallbackId) {
   let title = '';
@@ -28,23 +58,36 @@ function extractSessionTitle(events, fallbackId) {
   return fallbackId;
 }
 
-async function readSessionLog(sessionData, sessionPersistence, sessionId, { signal, copy = true } = {}) {
+async function readSessionLog(sessionData, sessionPersistence, sessionId, { signal, copy = false } = {}) {
+  // Prefer sessionPersistence directly to avoid full Zod validation on every event during bulk list/export.
+  if (sessionPersistence && typeof sessionPersistence.open === 'function') {
+    try {
+      const handle = await sessionPersistence.open(sessionId, 'read', signal ? { signal } : {});
+      try {
+        const read = await handle.read(0, undefined, signal ? { signal } : {});
+        const result = {
+          header: handle.header,
+          events: Array.isArray(read?.events) ? read.events : [],
+          inheritedEventCount: typeof handle.inheritedEventCount === 'number' ? handle.inheritedEventCount : undefined,
+        };
+        return copy ? structuredClone(result) : result;
+      } finally {
+        await handle.close().catch(() => {});
+      }
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      if (!sessionData || typeof sessionData.open !== 'function') throw err;
+    }
+  }
   if (sessionData && typeof sessionData.open === 'function') {
     const data = await sessionData.open(sessionId, { mode: 'read', signal });
     const rawEvents = typeof data.snapshotEvents === 'function'
       ? data.snapshotEvents()
       : (Array.isArray(data.events) ? data.events : []);
-    return copy ? structuredClone({ header: data.header, events: Array.from(rawEvents) }) : { header: data.header, events: rawEvents };
-  }
-  if (sessionPersistence && typeof sessionPersistence.open === 'function') {
-    const handle = await sessionPersistence.open(sessionId, 'read', { signal });
-    try {
-      const read = await handle.read(0, undefined, { signal });
-      const result = { header: handle.header, events: Array.isArray(read?.events) ? read.events : [] };
-      return copy ? structuredClone(result) : result;
-    } finally {
-      await handle.close().catch(() => {});
-    }
+    const inheritedEventCount = typeof data.inheritedEventCount === 'number' ? data.inheritedEventCount : undefined;
+    return copy
+      ? structuredClone({ header: data.header, events: Array.from(rawEvents), inheritedEventCount })
+      : { header: data.header, events: rawEvents, inheritedEventCount };
   }
   throw new Error('sessionData / sessionPersistence 不可用');
 }
@@ -100,19 +143,18 @@ function trackStage(onProgress, stage, total) {
   return () => onProgress?.(stage, ++completed, total);
 }
 
-export async function listDshWorkspacesAndSessions({ workspaceRegistry, sessionData, sessionPersistence, includeArchived = false, onProgress, signal }) {
+export async function listDshWorkspacesAndSessions({ workspaceRegistry, sessionData, sessionPersistence, includeArchived = false, onProgress, signal, concurrency = DEFAULT_READ_CONCURRENCY }) {
   const { groups, archivedSet, archivedSessions, total } = getSessionGroups(workspaceRegistry, includeArchived);
   const pinnedSet = new Set((workspaceRegistry.pinnedSessionIds || []).map(String));
   const workspaces = [];
   const tick = trackStage(onProgress, 'list', total);
+  const nonEmptyGroups = groups.filter(({ ids }) => ids.length > 0);
 
-  for (const { ws, ids } of groups) {
+  for (const { ws, ids } of nonEmptyGroups) {
     signal?.throwIfAborted();
-    if (!ids.length) continue;
     const { primaryPath, linkedPaths } = getWorkspaceDirectories(workspaceRegistry, ws);
     const dirCheck = primaryPath ? await inspectDirectory(primaryPath) : { exists: false };
-    const sessions = [];
-    for (const sid of ids) {
+    const sessions = await runWithConcurrency(ids, concurrency, async (sid) => {
       signal?.throwIfAborted();
       const idStr = String(sid);
       const isArchived = archivedSet.has(idStr);
@@ -132,7 +174,8 @@ export async function listDshWorkspacesAndSessions({ workspaceRegistry, sessionD
         signal?.throwIfAborted();
         readable = false;
       }
-      sessions.push({
+      tick();
+      return {
         id: idStr,
         workspaceId: String(ws.id),
         title,
@@ -142,9 +185,8 @@ export async function listDshWorkspacesAndSessions({ workspaceRegistry, sessionD
         archived: isArchived,
         pinned: pinnedSet.has(idStr),
         readable,
-      });
-      tick();
-    }
+      };
+    }, signal);
     workspaces.push({
       id: String(ws.id),
       title: ws.title || primaryPath || String(ws.id),
@@ -211,32 +253,44 @@ export async function exportDshBackup({ workspaceRegistry, sessionData, sessionP
   const exportedSessions = [];
   const failed = [];
   const attachmentRefs = { images: new Map(), files: new Map() };
+  const readConcurrency = options.concurrency || DEFAULT_READ_CONCURRENCY;
 
   for (const { ws, ids } of groups) {
     if (!ids.length) continue;
     const { primaryPath, linkedPaths } = getWorkspaceDirectories(workspaceRegistry, ws);
-    const wsSessions = [];
-    for (const sid of ids) {
+    const results = await runWithConcurrency(ids, readConcurrency, async (sid) => {
       const idStr = String(sid);
       const isArchived = archivedSet.has(idStr);
       try {
-        const log = await readSessionLog(sessionData, sessionPersistence, sid);
+        const log = await readSessionLog(sessionData, sessionPersistence, sid, { copy: false });
         collectAttachmentRefs(log.events, attachmentRefs);
-        const sessionRecord = {
-          id: idStr,
-          workspaceId: String(ws.id),
-          title: extractSessionTitle(log.events, idStr),
-          archived: isArchived,
-          pinned: pinnedSet.has(idStr),
-          header: log.header,
-          events: log.events,
+        return {
+          ok: true,
+          idStr,
+          sessionRecord: {
+            id: idStr,
+            workspaceId: String(ws.id),
+            title: extractSessionTitle(log.events, idStr),
+            archived: isArchived,
+            pinned: pinnedSet.has(idStr),
+            header: log.header,
+            ...(typeof log.inheritedEventCount === 'number' ? { inheritedEventCount: log.inheritedEventCount } : {}),
+            events: log.events,
+          },
         };
-        wsSessions.push(idStr);
-        exportedSessions.push(sessionRecord);
       } catch (err) {
-        failed.push({ sessionId: idStr, error: err?.message || String(err) });
+        return { ok: false, idStr, error: err?.message || String(err) };
       } finally {
         tickSession();
+      }
+    });
+    const wsSessions = [];
+    for (const res of results) {
+      if (res.ok) {
+        wsSessions.push(res.idStr);
+        exportedSessions.push(res.sessionRecord);
+      } else {
+        failed.push({ sessionId: res.idStr, error: res.error });
       }
     }
     if (wsSessions.length > 0) {
@@ -254,8 +308,10 @@ export async function exportDshBackup({ workspaceRegistry, sessionData, sessionP
 
   const embeddedAttachments = { images: {}, files: {} };
   if (attachments) {
-    const tickAttachment = trackStage(options.onProgress, 'exportAttachments', attachmentRefs.images.size + attachmentRefs.files.size);
-    for (const [attId, ref] of attachmentRefs.images.entries()) {
+    const imageEntries = Array.from(attachmentRefs.images.entries());
+    const fileEntries = Array.from(attachmentRefs.files.entries());
+    const tickAttachment = trackStage(options.onProgress, 'exportAttachments', imageEntries.length + fileEntries.length);
+    await runWithConcurrency(imageEntries, DEFAULT_ATTACHMENT_CONCURRENCY, async ([attId, ref]) => {
       try {
         if (typeof attachments.readImage === 'function') {
           const stored = await attachments.readImage(ref);
@@ -272,8 +328,8 @@ export async function exportDshBackup({ workspaceRegistry, sessionData, sessionP
       } finally {
         tickAttachment();
       }
-    }
-    for (const [attId, ref] of attachmentRefs.files.entries()) {
+    });
+    await runWithConcurrency(fileEntries, DEFAULT_ATTACHMENT_CONCURRENCY, async ([attId, ref]) => {
       try {
         if (typeof attachments.readFileStream === 'function') {
           const chunks = [];
@@ -292,7 +348,7 @@ export async function exportDshBackup({ workspaceRegistry, sessionData, sessionP
       } finally {
         tickAttachment();
       }
-    }
+    });
   }
 
   return {
@@ -323,7 +379,7 @@ export async function importDshBackup({ workspaceRegistry, sessionData, agents, 
     const images = Object.entries(backup.attachments.images || {});
     const files = Object.entries(backup.attachments.files || {});
     const tickAttachment = trackStage(onProgress, 'importAttachments', images.length + files.length);
-    for (const [oldId, item] of images) {
+    await runWithConcurrency(images, DEFAULT_ATTACHMENT_CONCURRENCY, async ([oldId, item]) => {
       try {
         if (item?.base64 && typeof attachments.saveImage === 'function') {
           const saved = await attachments.saveImage({
@@ -337,8 +393,8 @@ export async function importDshBackup({ workspaceRegistry, sessionData, agents, 
       } finally {
         tickAttachment();
       }
-    }
-    for (const [oldId, item] of files) {
+    });
+    await runWithConcurrency(files, DEFAULT_ATTACHMENT_CONCURRENCY, async ([oldId, item]) => {
       try {
         if (item?.base64 && typeof attachments.saveFile === 'function') {
           const saved = await attachments.saveFile({
@@ -353,7 +409,7 @@ export async function importDshBackup({ workspaceRegistry, sessionData, agents, 
       } finally {
         tickAttachment();
       }
-    }
+    });
   }
 
   const wsByOldId = new Map();
@@ -414,39 +470,104 @@ export async function importDshBackup({ workspaceRegistry, sessionData, agents, 
   }
 
   const tickSession = trackStage(onProgress, 'importSessions', backup.sessions.length);
-  for (const sess of backup.sessions) {
+  const sessionOutcomes = await runWithConcurrency(backup.sessions, DEFAULT_IMPORT_CONCURRENCY, async (sess) => {
     const wsEntry = wsByOldId.get(String(sess.workspaceId));
     if (!wsEntry || wsEntry.skipped) {
-      skipped.push({
-        sourceSessionId: sess.id,
-        title: sess.title,
-        reason: wsEntry?.reason || '所属工作区未找到或目录不存在',
-      });
       tickSession();
-      continue;
+      return {
+        status: 'skipped',
+        record: {
+          sourceSessionId: sess.id,
+          title: sess.title,
+          reason: wsEntry?.reason || '所属工作区未找到或目录不存在',
+        },
+      };
     }
     try {
       const newSessionId = `session-${randomUUID()}`;
-      const events = structuredClone(sess.events || []).map((event) =>
+      const sourceEvents = idMap.size > 0 ? structuredClone(sess.events || []) : (sess.events || []);
+      const events = sourceEvents.map((event) =>
         event.type === 'session-log-deepseek/delivery-accepted'
           // The receipt belongs to the source session; preserve its payload and sequence without activating it.
           ? { ...event, type: 'dsh-session-migrator/source-delivery-accepted', ignorable: true }
           : event);
       if (idMap.size > 0) remapAttachmentIds(events, idMap);
+      let lastInheritedMarkerIdx = -1;
+      for (let i = events.length - 1; i >= 0; i--) {
+        if (events[i]?.type === 'session/end-seed' && events[i]?.data?.inherited === true) {
+          lastInheritedMarkerIdx = i;
+          break;
+        }
+      }
+      const isSeeded = lastInheritedMarkerIdx >= 0 || Boolean(sess.header?.isSeeded);
+      const inheritedEventCount = isSeeded
+        ? (lastInheritedMarkerIdx >= 0
+          ? lastInheritedMarkerIdx
+          : (Number.isInteger(sess.inheritedEventCount) && sess.inheritedEventCount >= 0 && sess.inheritedEventCount <= events.length
+            ? sess.inheritedEventCount
+            : events.length))
+        : undefined;
       const header = {
         version: sess.header?.version || SESSION_FORMAT_VERSION,
         id: newSessionId,
         createdAt: sess.header?.createdAt || Date.now(),
         cwd: wsEntry.canonicalPath,
-        isSeeded: false,
+        isSeeded,
+        ...(Number.isSafeInteger(sess.header?.delegationDepth) && sess.header.delegationDepth >= 0
+          ? { delegationDepth: sess.header.delegationDepth }
+          : {}),
+        ...(typeof sess.header?.agentPreset === 'string' && sess.header.agentPreset
+          ? { agentPreset: sess.header.agentPreset }
+          : {}),
       };
-      const data = await sessionData.create(header, { seed: events });
-      const handle = await agents.createFromData(data);
-      try {
-        await handle.dispose();
-      } catch {
-        // ignore
+      const createOptions = isSeeded ? { seed: events, inheritedEventCount } : { seed: events };
+      const data = await sessionData.create(header, createOptions);
+      if (typeof data?.flush === 'function') {
+        // Fast path: persist the seeded log directly without spinning up a live Agent runtime.
+        try {
+          await data.flush();
+        } finally {
+          if (typeof data.close === 'function') await data.close().catch(() => {});
+        }
+      } else if (agents && typeof agents.createFromData === 'function') {
+        const handle = await agents.createFromData(data);
+        try {
+          await handle.dispose();
+        } catch {
+          // ignore
+        }
       }
+      return {
+        status: 'persisted',
+        wsEntry,
+        sess,
+        newSessionId,
+      };
+    } catch (err) {
+      return {
+        status: 'failed',
+        record: {
+          sourceSessionId: sess.id,
+          title: sess.title,
+          error: err?.message || String(err),
+        },
+      };
+    } finally {
+      tickSession();
+    }
+  });
+
+  for (const outcome of sessionOutcomes) {
+    if (outcome.status === 'skipped') {
+      skipped.push(outcome.record);
+      continue;
+    }
+    if (outcome.status === 'failed') {
+      failed.push(outcome.record);
+      continue;
+    }
+    const { wsEntry, sess, newSessionId } = outcome;
+    try {
       await wsEntry.ws.attachSession(newSessionId);
       if (sess.pinned && typeof workspaceRegistry.pinSession === 'function') {
         await workspaceRegistry.pinSession(newSessionId).catch(() => {});
@@ -466,8 +587,6 @@ export async function importDshBackup({ workspaceRegistry, sessionData, agents, 
         title: sess.title,
         error: err?.message || String(err),
       });
-    } finally {
-      tickSession();
     }
   }
 
