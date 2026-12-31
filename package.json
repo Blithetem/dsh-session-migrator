@@ -1,9 +1,31 @@
 {
-  "name": "@local/dsh-session-migrator",
-  "version": "1.0.1",
-  "private": true,
+  "name": "dsh-session-migrator",
+  "version": "1.0.2",
   "type": "module",
   "description": "Losslessly migrate Codex and Claude Code workspaces and sessions into DeepSeek Harness while preserving linked directories.",
+  "license": "MIT",
+  "author": "Blithetem",
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "codex",
+    "claude-code",
+    "session-migrator",
+    "workspace-migrator"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Blithetem/dsh-session-migrator.git"
+  },
+  "homepage": "https://github.com/Blithetem/dsh-session-migrator#readme",
+  "bugs": {
+    "url": "https://github.com/Blithetem/dsh-session-migrator/issues"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
   "engines": {
     "dsh": ">=0.4.0-rc.1 <0.5.0"
   },
@@ -21,7 +43,9 @@
     "cordis.patch.yml",
     "locale/*.json",
     "docs",
-    "icon.svg"
+    "icon.svg",
+    "README.md",
+    "LICENSE"
   ],
   "dsh": {
     "bundle": {

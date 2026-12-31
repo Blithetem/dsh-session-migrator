@@ -1,5 +1,5 @@
 window.__ModuleLoader__.load({
-  id: '@local/dsh-session-migrator',
+  id: 'dsh-session-migrator',
   factory(require) {
     const React = require('react');
     const h = React.createElement;
@@ -65,7 +65,7 @@ window.__ModuleLoader__.load({
       }, h(MigrateIcon, { size: 15 }));
     }
 
-    const PKG_NAME = '@local/dsh-session-migrator';
+    const PKG_NAME = 'dsh-session-migrator';
 
     function PluginDetailOpenAction({ subject }) {
       if (subject?.kind !== 'bundle' && subject?.kind !== 'row') return null;

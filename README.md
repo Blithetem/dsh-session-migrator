@@ -13,6 +13,10 @@ DeepSeek Harness (DSH) 插件：将本机 **Codex**（`~/.codex`）与 **Claude 
 
 ## 安装方式
 
+### 通过 npm 安装（推荐）
+
+在 DeepSeek Harness 中打开 **插件 → 添加插件**，输入包名 `dsh-session-migrator` 安装并启用。
+
 ### 从本地目录安装
 
 1. 克隆本仓库到本地目录：
