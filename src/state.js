@@ -40,8 +40,9 @@ export async function loadMigratorState(statePath, workspaceRegistry) {
     const legacy = await readStateFile(legacyPath);
     if (legacy) {
       const adopted = {};
+      const archivedSet = new Set((workspaceRegistry.archivedSessionIds || []).map(String));
       for (const [key, rec] of Object.entries(legacy.imported)) {
-        if (rec?.dshSessionId && workspaceRegistry.resolveBySession(rec.dshSessionId)) {
+        if (rec?.dshSessionId && !archivedSet.has(String(rec.dshSessionId)) && workspaceRegistry.resolveBySession(rec.dshSessionId)) {
           adopted[key] = rec;
         }
       }

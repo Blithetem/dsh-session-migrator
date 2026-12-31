@@ -9,6 +9,11 @@ function sessionExistsInInstance(workspaceRegistry, dshSessionId) {
   if (!dshSessionId) return false;
   if (!workspaceRegistry) return true;
   try {
+    const archivedIds = workspaceRegistry.archivedSessionIds;
+    if (Array.isArray(archivedIds) && archivedIds.some((id) => String(id) === String(dshSessionId))) {
+      // Archived sessions in DSH should not block re-importing
+      return false;
+    }
     return Boolean(workspaceRegistry.resolveBySession(dshSessionId));
   } catch {
     return false;
@@ -230,9 +235,6 @@ export async function runMigration(deps, request = {}) {
         const handle = await agents.createFromData(data, { signal });
         await handle.dispose();
         await workspace.attachSession(newSessionId);
-        if (s.archived) {
-          await workspaceRegistry.archiveSession(newSessionId).catch(() => {});
-        }
 
         state.imported[s.importKey] = {
           dshSessionId: newSessionId,

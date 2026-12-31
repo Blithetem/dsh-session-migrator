@@ -1,6 +1,6 @@
 {
   "name": "dsh-session-migrator",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "type": "module",
   "description": "Losslessly migrate Codex and Claude Code workspaces and sessions into DeepSeek Harness while preserving linked directories.",
   "license": "MIT",
