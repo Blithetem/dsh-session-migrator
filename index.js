@@ -1,0 +1,110 @@
+import { scanAllSources, runMigration } from './src/migrator.js';
+
+export const name = 'dsh-session-migrator';
+export const inject = ['workspaceRegistry', 'sessionData', 'agents'];
+
+const SCAN_PATH = '/api/dsh-session-migrator/scan';
+const MIGRATE_PATH = '/api/dsh-session-migrator/migrate';
+
+function jsonResponse(body, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+    },
+  });
+}
+
+export function apply(ctx, config = {}) {
+  let activeMigration = null;
+
+  const getDeps = () => ({
+    workspaceRegistry: ctx.workspaceRegistry,
+    sessionData: ctx.sessionData,
+    agents: ctx.agents,
+    attachments: ctx.get('attachments'),
+    logger: ctx.logger,
+  });
+
+  const doScan = async (params = {}) => {
+    return scanAllSources({
+      workspaceRegistry: ctx.workspaceRegistry,
+      sources: params.sources,
+      codexDir: config.codexDir,
+      claudeDir: config.claudeDir,
+    });
+  };
+
+  const doMigrate = async (params = {}) => {
+    if (activeMigration) {
+      return { ok: false, error: '当前已有迁移任务正在运行，请稍候完成后再试。' };
+    }
+    const controller = new AbortController();
+    const promise = (async () => {
+      try {
+        return await runMigration(getDeps(), {
+          items: Array.isArray(params.items) ? params.items : [],
+          skipAlreadyImported: params.skipAlreadyImported !== false,
+          codexDir: config.codexDir,
+          claudeDir: config.claudeDir,
+          signal: controller.signal,
+        });
+      } finally {
+        activeMigration = null;
+      }
+    })();
+    activeMigration = { controller, promise };
+    return promise;
+  };
+
+  // Register authenticated HTTP routes on ctx.connection.fetch
+  ctx.inject(['connection'], (connCtx) => {
+    const fetchRegistry = connCtx.connection?.fetch;
+    if (!fetchRegistry || typeof fetchRegistry.register !== 'function') return;
+
+    connCtx.effect(() => fetchRegistry.register({
+      path: SCAN_PATH,
+      methods: ['GET', 'POST'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        try {
+          let params = {};
+          if (request.method === 'POST') {
+            try { params = await request.json(); } catch { params = {}; }
+          }
+          const data = await doScan(params);
+          return jsonResponse({ ok: true, ...data });
+        } catch (err) {
+          connCtx.logger?.error?.('dsh-session-migrator: scan failed', err);
+          return jsonResponse({ ok: false, error: err?.message || String(err) }, 500);
+        }
+      },
+    }), 'dsh-session-migrator: scan route');
+
+    connCtx.effect(() => fetchRegistry.register({
+      path: MIGRATE_PATH,
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        try {
+          let params = {};
+          try { params = await request.json(); } catch { params = {}; }
+          const result = await doMigrate(params);
+          return jsonResponse(result, result.ok === false ? 409 : 200);
+        } catch (err) {
+          connCtx.logger?.error?.('dsh-session-migrator: migrate failed', err);
+          return jsonResponse({ ok: false, error: err?.message || String(err) }, 500);
+        }
+      },
+    }), 'dsh-session-migrator: migrate route');
+  });
+
+  // Abort running migration on plugin unload
+  ctx.effect(() => async () => {
+    if (activeMigration) {
+      activeMigration.controller.abort();
+      await activeMigration.promise.catch(() => {});
+    }
+  }, 'dsh-session-migrator: shutdown');
+}

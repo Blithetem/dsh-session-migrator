@@ -1,0 +1,4 @@
+- insert:
+    - id: dsh-session-migrator
+      name: '@local/dsh-session-migrator'
+      config: {}

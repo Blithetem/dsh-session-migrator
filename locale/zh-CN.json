@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "会话与工作区迁移",
+    "description": "只读扫描本机 Codex 与 Claude Code 的工作区、关联目录及完整会话历史（含思考过程、工具调用与图片附件），无损迁移到 DeepSeek Harness，自动去重且无需重启。",
+    "detail": "docs/DETAIL.md"
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Session & workspace migrator",
+    "description": "Read-only scanner and lossless migrator for local Codex and Claude Code workspaces, linked directories, and full conversation histories into DeepSeek Harness without restarting.",
+    "detail": "docs/DETAIL.md"
+  }
+}
