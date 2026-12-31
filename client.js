@@ -3,7 +3,65 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react');
     const h = React.createElement;
-    const { useState, useEffect, useCallback, useMemo } = React;
+    const { useState, useEffect, useCallback, useMemo, useRef } = React;
+
+    const API = 'api/dsh-session-migrator';
+    const MODE_LABELS = {
+      'dsh-import': '导入 DSH 备份',
+      'dsh-export': '导出 DSH 备份',
+      migrate: '从 Codex / Claude 导入',
+    };
+    const STAGE_LABELS = {
+      list: '读取会话清单',
+      scanSources: '扫描 Codex / Claude 会话',
+      migrateSessions: '迁移会话',
+      exportSessions: '读取会话',
+      exportAttachments: '收集附件',
+      pack: '压缩备份',
+      download: '接收备份文件',
+      upload: '上传备份文件',
+      unpack: '解压并检查备份文件',
+      importAttachments: '还原附件',
+      importWorkspaces: '还原工作区',
+      importSessions: '导入会话',
+    };
+
+    async function withJobProgress(run, initialStage, setProgress, signal) {
+      const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, '0')).join('');
+      const controller = new AbortController();
+      const abort = () => controller.abort();
+      signal?.addEventListener('abort', abort, { once: true });
+      if (signal?.aborted) abort();
+      const requestSignal = controller.signal;
+      const headers = { 'x-dsh-operation-id': id };
+      let polling = true;
+      let timer;
+      const stopPolling = () => { polling = false; clearTimeout(timer); };
+      const show = (value) => { if (!requestSignal.aborted) setProgress(value); };
+      const poll = async () => {
+        try {
+          const res = await fetch(`${API}/progress?id=${id}`, { signal: requestSignal });
+          const data = res.ok ? await res.json() : null;
+          if (polling && data?.progress) show(data.progress);
+        } catch {
+          // The operation response remains the source of truth when progress is unavailable.
+        }
+        if (polling && !requestSignal.aborted) timer = setTimeout(poll, 500);
+      };
+      show({ stage: initialStage });
+      timer = setTimeout(poll, 500);
+      try {
+        return await run({ headers, signal: requestSignal, showLocalStage(stage) {
+          stopPolling();
+          show({ stage });
+        } });
+      } finally {
+        stopPolling();
+        show(null);
+        abort();
+        signal?.removeEventListener('abort', abort);
+      }
+    }
 
     const listeners = new Set();
     let modalOpen = false;
@@ -46,8 +104,8 @@ window.__ModuleLoader__.load({
     function SidebarHeaderTrigger() {
       return h('button', {
         type: 'button',
-        title: '迁移 Codex / Claude 会话与工作区',
-        'aria-label': '迁移 Codex / Claude 会话与工作区',
+        title: '导入、导出或迁移会话与工作区',
+        'aria-label': '导入、导出或迁移会话与工作区',
         onClick: (e) => { e.stopPropagation(); setModalOpen(true); },
         style: {
           display: 'inline-flex',
@@ -134,7 +192,7 @@ window.__ModuleLoader__.load({
 
     function MigratorModal() {
       const [open, setOpen] = useState(modalOpen);
-      const [mode, setMode] = useState('migrate'); // 'migrate' | 'dsh-export'
+      const [mode, setMode] = useState(null);
       const [loading, setLoading] = useState(false);
       const [migrating, setMigrating] = useState(false);
       const [scanData, setScanData] = useState(null);
@@ -149,8 +207,16 @@ window.__ModuleLoader__.load({
       const [dshBusy, setDshBusy] = useState(false);
       const [dshSelected, setDshSelected] = useState(() => new Set());
       const [dshExpanded, setDshExpanded] = useState(() => new Set());
-      const [dshIncludeArchived, setDshIncludeArchived] = useState(true);
+      const [dshIncludeArchived, setDshIncludeArchived] = useState(false);
       const [dshBanner, setDshBanner] = useState(null);
+      const [restoreResult, setRestoreResult] = useState(null);
+      const [backupFile, setBackupFile] = useState(null);
+      const [progress, setProgress] = useState(null);
+      const [scanRevision, setScanRevision] = useState(0);
+      const fileInput = useRef(null);
+      const dialog = useRef(null);
+      const initializedExportSelection = useRef(false);
+      const busy = migrating || dshBusy;
 
       useEffect(() => {
         const onChange = (v) => setOpen(v);
@@ -158,13 +224,32 @@ window.__ModuleLoader__.load({
         return () => listeners.delete(onChange);
       }, []);
 
-      const doScan = useCallback(async () => {
+      useEffect(() => {
+        if (!open) return;
+        const opener = document.activeElement;
+        dialog.current?.focus();
+        const keepFocusInside = (e) => {
+          if (dialog.current && !dialog.current.contains(e.target)) dialog.current.focus();
+        };
+        document.addEventListener('focusin', keepFocusInside);
+        return () => {
+          document.removeEventListener('focusin', keepFocusInside);
+          opener?.focus();
+        };
+      }, [open]);
+
+      useEffect(() => {
+        if (open && busy) dialog.current?.focus();
+      }, [open, busy]);
+
+      const doScan = useCallback(async (signal) => {
         setLoading(true);
-        setError(null);
-        setResult(null);
+        setScanData(null);
+        setSelectedKeys(new Set());
         try {
-          const res = await fetch('api/dsh-session-migrator/scan', { method: 'GET' });
+          const res = await fetch(`${API}/scan`, { signal });
           const data = await res.json();
+          if (signal.aborted) return;
           if (!res.ok || !data.ok) {
             throw new Error(data.error || `扫描失败 (HTTP ${res.status})`);
           }
@@ -187,48 +272,79 @@ window.__ModuleLoader__.load({
           setSelectedKeys(nextSel);
           setExpandedWs(nextExp);
         } catch (err) {
-          setError(err?.message || String(err));
+          if (!signal.aborted) setError(err?.message || String(err));
         } finally {
-          setLoading(false);
+          if (!signal.aborted) setLoading(false);
         }
       }, []);
 
-      const doScanDsh = useCallback(async (incArch = dshIncludeArchived) => {
+      const doScanDsh = useCallback(async (incArch, signal) => {
         setDshLoading(true);
-        setError(null);
+        setDshData(null);
         try {
-          const res = await fetch('api/dsh-session-migrator/dsh-list', {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ includeArchived: incArch }),
-          });
-          const data = await res.json();
-          if (!res.ok || !data.ok) {
-            throw new Error(data.error || `读取 DSH 会话失败 (HTTP ${res.status})`);
-          }
+          const data = await withJobProgress(async ({ headers, signal: requestSignal }) => {
+            const res = await fetch(`${API}/dsh-list`, {
+              method: 'POST', signal: requestSignal,
+              headers: { ...headers, 'content-type': 'application/json' },
+              body: JSON.stringify({ includeArchived: incArch }),
+            });
+            const payload = await res.json();
+            if (!res.ok || !payload.ok) throw new Error(payload.error || `读取 DSH 会话失败 (HTTP ${res.status})`);
+            return payload;
+          }, 'list', setProgress, signal);
+          if (signal.aborted) return;
           setDshData(data);
           const nextSel = new Set();
-          const nextExp = new Set();
           for (const ws of data.workspaces || []) {
-            if ((ws.sessions || []).length > 0) nextExp.add(ws.id);
             for (const s of ws.sessions || []) {
               if (s.readable) nextSel.add(s.id);
             }
           }
-          setDshSelected(nextSel);
-          setDshExpanded(nextExp);
+          const retainSelection = initializedExportSelection.current;
+          initializedExportSelection.current = true;
+          setDshSelected((previous) => retainSelection ? new Set([...previous].filter((id) => nextSel.has(id))) : nextSel);
         } catch (err) {
-          setError(err?.message || String(err));
+          if (!signal.aborted) setError(err?.message || String(err));
         } finally {
-          setDshLoading(false);
+          if (!signal.aborted) setDshLoading(false);
         }
-      }, [dshIncludeArchived]);
+      }, []);
 
       useEffect(() => {
-        if (!open) return;
-        if (mode === 'migrate') doScan();
-        else doScanDsh(dshIncludeArchived);
-      }, [open, mode, doScan, doScanDsh, dshIncludeArchived]);
+        if (!open || (mode !== 'migrate' && mode !== 'dsh-export')) return;
+        const controller = new AbortController();
+        if (mode === 'migrate') void doScan(controller.signal);
+        if (mode === 'dsh-export') void doScanDsh(dshIncludeArchived, controller.signal);
+        return () => controller.abort();
+      }, [open, mode, doScan, doScanDsh, dshIncludeArchived, scanRevision]);
+
+      const chooseMode = (next) => {
+        setMode(next);
+        setError(null);
+        setProgress(null);
+        setDshBanner(null);
+        setRestoreResult(null);
+        setResult(null);
+        setBackupFile(null);
+        setDshExpanded(new Set());
+        setDshData(null);
+        setDshSelected(new Set());
+        initializedExportSelection.current = false;
+        setScanData(null);
+        setSelectedKeys(new Set());
+      };
+      const closeModal = () => {
+        if (busy) return;
+        chooseMode(null);
+        setDshIncludeArchived(false);
+        setModalOpen(false);
+      };
+      const refreshList = () => {
+        setError(null);
+        setDshBanner(null);
+        setResult(null);
+        setScanRevision((n) => n + 1);
+      };
 
       const filteredWorkspaces = useMemo(() => {
         const list = scanData?.workspaces || [];
@@ -301,23 +417,35 @@ window.__ModuleLoader__.load({
       };
 
       const handleMigrate = async () => {
-        if (selectedKeys.size === 0 || migrating) return;
+        if (selectedKeys.size === 0 || busy || loading) return;
         setMigrating(true);
         setError(null);
         setResult(null);
         try {
-          const res = await fetch('api/dsh-session-migrator/migrate', {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ items: [...selectedKeys], skipAlreadyImported: true }),
+          const data = await withJobProgress(async ({ headers, signal }) => {
+            const res = await fetch(`${API}/migrate`, {
+              method: 'POST', signal,
+              headers: { ...headers, 'content-type': 'application/json' },
+              body: JSON.stringify({ items: [...selectedKeys], skipAlreadyImported: true }),
+            });
+            const payload = await res.json();
+            if (!res.ok || payload.ok === false) throw new Error(payload.error || `迁移失败 (HTTP ${res.status})`);
+            return payload;
+          }, 'scanSources', setProgress);
+          void refreshHostSessions().catch(() => {});
+          const importedKeys = new Set(data.imported.map((item) => item.importKey));
+          setSelectedKeys((keys) => new Set([...keys].filter((key) => !importedKeys.has(key))));
+          setScanData((prev) => {
+            if (!prev) return prev;
+            return {
+              ...prev,
+              summary: { ...prev.summary, pendingSessions: prev.summary.pendingSessions - importedKeys.size },
+              workspaces: prev.workspaces.map((ws) => {
+                const sessions = ws.sessions.map((s) => importedKeys.has(s.importKey) ? { ...s, alreadyImported: true } : s);
+                return { ...ws, sessions, importedCount: sessions.filter((s) => s.alreadyImported).length };
+              }),
+            };
           });
-          const data = await res.json();
-          if (!res.ok || data.ok === false) {
-            throw new Error(data.error || `迁移失败 (HTTP ${res.status})`);
-          }
-          setResult(data);
-          await refreshHostSessions().catch(() => {});
-          await doScan();
           setResult(data);
         } catch (err) {
           setError(err?.message || String(err));
@@ -369,26 +497,31 @@ window.__ModuleLoader__.load({
       };
 
       const handleDshExport = async () => {
-        if (dshSelected.size === 0 || dshBusy) return;
+        if (!dshData || dshSelected.size === 0 || busy || dshLoading) return;
         setDshBusy(true);
         setError(null);
         setDshBanner(null);
         try {
-          const res = await fetch('api/dsh-session-migrator/dsh-export', {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ sessionIds: [...dshSelected], includeArchived: dshIncludeArchived, compress: true }),
-          });
-          if (!res.ok) {
-            const errData = await res.json().catch(() => ({}));
-            throw new Error(errData.error || `导出失败 (HTTP ${res.status})`);
-          }
-          const disp = res.headers.get('content-disposition') || '';
-          const m = /filename="?([^";]+)"?/i.exec(disp);
-          const filename = m ? m[1] : `dsh-backup-${Date.now()}.json.gz`;
-          const sumHeader = res.headers.get('x-dsh-export-summary');
-          const summary = sumHeader ? JSON.parse(decodeURIComponent(sumHeader)) : null;
-          const blob = await res.blob();
+          const { filename, summary, blob } = await withJobProgress(async ({ headers, signal, showLocalStage }) => {
+            const res = await fetch(`${API}/dsh-export`, {
+              method: 'POST', signal,
+              headers: { ...headers, 'content-type': 'application/json' },
+              body: JSON.stringify({ sessionIds: [...dshSelected], includeArchived: dshIncludeArchived, compress: true }),
+            });
+            if (!res.ok) {
+              const errData = await res.json().catch(() => ({}));
+              throw new Error(errData.error || `导出失败 (HTTP ${res.status})`);
+            }
+            const disp = res.headers.get('content-disposition') || '';
+            const m = /filename="?([^";]+)"?/i.exec(disp);
+            const sumHeader = res.headers.get('x-dsh-export-summary');
+            showLocalStage('download');
+            return {
+              filename: m ? m[1] : `dsh-backup-${Date.now()}.json.gz`,
+              summary: sumHeader ? JSON.parse(decodeURIComponent(sumHeader)) : null,
+              blob: await res.blob(),
+            };
+          }, 'exportSessions', setProgress);
           const dlUrl = URL.createObjectURL(blob);
           const a = document.createElement('a');
           a.href = dlUrl;
@@ -399,8 +532,8 @@ window.__ModuleLoader__.load({
           setTimeout(() => URL.revokeObjectURL(dlUrl), 5000);
           const sizeKb = Math.max(1, Math.round(blob.size / 1024));
           setDshBanner(summary
-            ? `导出完成（${filename}，${sizeKb} KB）：共 ${summary.workspaceCount} 个工作区、${summary.sessionCount} 条会话、${summary.imageAttachmentCount + summary.fileAttachmentCount} 个附件。`
-            : `导出完成：已下载 ${filename}（${sizeKb} KB）。`);
+            ? `已发起下载（${filename}，${sizeKb} KB）：${summary.workspaceCount} 个工作区、${summary.sessionCount} 条会话、${summary.imageAttachmentCount + summary.fileAttachmentCount} 个附件，${summary.failedCount} 条会话读取失败`
+            : `已发起下载：${filename}（${sizeKb} KB）`);
         } catch (err) {
           setError(err?.message || String(err));
         } finally {
@@ -408,26 +541,29 @@ window.__ModuleLoader__.load({
         }
       };
 
-      const handleDshImportFile = async (file) => {
-        if (!file || dshBusy) return;
+      const handleDshImport = async () => {
+        if (!backupFile || busy) return;
         setDshBusy(true);
         setError(null);
         setDshBanner(null);
+        setRestoreResult(null);
         try {
-          const buf = await file.arrayBuffer();
-          const res = await fetch('api/dsh-session-migrator/dsh-import', {
-            method: 'POST',
-            headers: { 'content-type': 'application/octet-stream' },
-            body: buf,
-          });
-          const data = await res.json();
-          if (!res.ok || data.ok === false) {
-            throw new Error(data.error || `导入备份失败 (HTTP ${res.status})`);
-          }
+          const data = await withJobProgress(async ({ headers, signal }) => {
+            const res = await fetch(`${API}/dsh-import`, {
+              method: 'POST', signal,
+              headers: { ...headers, 'content-type': 'application/octet-stream' },
+              body: backupFile,
+            });
+            const payload = await res.json();
+            if (!res.ok || payload.ok === false) throw new Error(payload.error || `导入备份失败 (HTTP ${res.status})`);
+            return payload;
+          }, 'upload', setProgress);
+          void refreshHostSessions().catch(() => {});
           const s = data.summary || {};
-          setDshBanner(`备份还原完成：新建工作区 ${s.createdWorkspaceCount || 0} 个，导入会话 ${s.importedCount || 0} 条，跳过 ${s.skippedCount || 0} 条，失败 ${s.failedCount || 0} 条。侧边栏已即时刷新。`);
-          await refreshHostSessions().catch(() => {});
-          await doScanDsh(dshIncludeArchived);
+          setBackupFile(null);
+          if (fileInput.current) fileInput.current.value = '';
+          setRestoreResult(data);
+          setDshBanner(`备份导入完成：新建 ${s.createdWorkspaceCount || 0} 个工作区，导入 ${s.importedCount || 0} 条会话，跳过 ${s.skippedCount || 0} 条，失败 ${s.failedCount || 0} 条`);
         } catch (err) {
           setError(err?.message || String(err));
         } finally {
@@ -436,6 +572,18 @@ window.__ModuleLoader__.load({
       };
 
       if (!open) return null;
+
+      const modeButton = (id) => h('button', {
+        key: id, type: 'button', disabled: busy, 'aria-pressed': mode === id,
+        onClick: () => { if (mode !== id) chooseMode(id); },
+        style: {
+          padding: '5px 12px', borderRadius: '8px', fontSize: '12px', fontWeight: 500,
+          cursor: busy ? 'not-allowed' : 'pointer',
+          border: `1px solid ${mode === id ? 'var(--dsw-alias-brand-primary, #2563eb)' : 'var(--dsw-alias-border-l2, #d1d5db)'}`,
+          background: mode === id ? 'var(--dsw-alias-brand-primary, #2563eb)' : 'transparent',
+          color: mode === id ? '#fff' : 'var(--dsw-alias-label-primary, inherit)',
+        },
+      }, MODE_LABELS[id]);
 
       const badgeStyle = (bg, fg) => ({
         display: 'inline-block',
@@ -464,7 +612,7 @@ window.__ModuleLoader__.load({
       }, label);
 
       return h('div', {
-        onClick: () => { if (!migrating) setModalOpen(false); },
+        onClick: closeModal,
         style: {
           position: 'fixed',
           inset: 0,
@@ -477,7 +625,21 @@ window.__ModuleLoader__.load({
         },
       },
         h('div', {
+          role: 'dialog', 'aria-modal': true, 'aria-label': '会话与工作区迁移',
+          ref: dialog, tabIndex: -1,
           onClick: (e) => e.stopPropagation(),
+          onKeyDown: (e) => {
+            if (e.key === 'Escape') { e.stopPropagation(); closeModal(); }
+            if (e.key !== 'Tab') return;
+            const controls = [...e.currentTarget.querySelectorAll('button:not(:disabled), input:not(:disabled)')];
+            const first = controls[0];
+            const last = controls.at(-1);
+            const active = document.activeElement;
+            if (!first || !controls.includes(active) || (e.shiftKey ? active === first : active === last)) {
+              e.preventDefault();
+              (e.shiftKey ? last : first)?.focus();
+            }
+          },
           style: {
             width: 'min(780px, 94vw)',
             maxHeight: '84vh',
@@ -502,49 +664,36 @@ window.__ModuleLoader__.load({
             },
           },
             h('div', null,
-              h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
-                h('span', { style: { fontSize: '16px', fontWeight: 600 } }, '会话与工作区迁移 / 导出备份'),
-                h('span', { style: { fontSize: '11px', fontWeight: 500, padding: '1px 6px', borderRadius: '999px', background: 'var(--dsw-alias-bg-layer-2, rgba(0,0,0,0.06))', color: 'var(--dsw-alias-label-secondary, #6b7280)' } }, 'v1.1.0')
-              ),
-              h('div', { style: { display: 'flex', gap: '8px', marginTop: '8px' } },
-                h('button', {
-                  type: 'button',
-                  disabled: migrating || dshBusy,
-                  onClick: () => { setMode('migrate'); setError(null); },
-                  style: {
-                    padding: '5px 12px', borderRadius: '8px', fontSize: '12px', fontWeight: 500, cursor: 'pointer',
-                    border: mode === 'migrate' ? '1px solid var(--dsw-alias-brand-primary, #2563eb)' : '1px solid var(--dsw-alias-border-l2, #d1d5db)',
-                    background: mode === 'migrate' ? 'var(--dsw-alias-brand-primary, #2563eb)' : 'transparent',
-                    color: mode === 'migrate' ? '#ffffff' : 'var(--dsw-alias-label-primary, inherit)',
-                  },
-                }, '从 Codex / Claude 导入'),
-                h('button', {
-                  type: 'button',
-                  disabled: migrating || dshBusy,
-                  onClick: () => { setMode('dsh-export'); setError(null); },
-                  style: {
-                    padding: '5px 12px', borderRadius: '8px', fontSize: '12px', fontWeight: 500, cursor: 'pointer',
-                    border: mode === 'dsh-export' ? '1px solid var(--dsw-alias-brand-primary, #2563eb)' : '1px solid var(--dsw-alias-border-l2, #d1d5db)',
-                    background: mode === 'dsh-export' ? 'var(--dsw-alias-brand-primary, #2563eb)' : 'transparent',
-                    color: mode === 'dsh-export' ? '#ffffff' : 'var(--dsw-alias-label-primary, inherit)',
-                  },
-                }, '导出 / 还原 DSH 完整备份')
-              )
+              h('div', { style: { fontSize: '16px', fontWeight: 500 } }, '会话与工作区迁移'),
+              h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '8px', marginTop: '8px' } },
+                ...Object.keys(MODE_LABELS).map(modeButton))
             ),
             h('button', {
               type: 'button',
-              disabled: migrating,
-              onClick: () => setModalOpen(false),
+              disabled: busy,
+              'aria-label': '关闭迁移向导',
+              onClick: closeModal,
               style: {
                 border: 'none',
                 background: 'transparent',
                 color: 'var(--dsw-alias-label-secondary, #6b7280)',
                 fontSize: '20px',
                 lineHeight: 1,
-                cursor: migrating ? 'not-allowed' : 'pointer',
+                cursor: busy ? 'not-allowed' : 'pointer',
                 padding: '4px 8px',
               },
             }, '×')
+          ),
+
+          mode === null && h('div', { style: { padding: '16px 20px', fontSize: '13px' } }, '请选择导入或导出。打开向导不会扫描会话'),
+          mode === 'dsh-import' && h('div', { style: { padding: '16px 20px', display: 'grid', gap: '8px', fontSize: '13px', minWidth: 0 } },
+            h('label', { htmlFor: 'dsh-migrator-backup-file' }, '选择要导入的 DSH 备份（.json.gz 或 .json）'),
+            h('input', {
+              id: 'dsh-migrator-backup-file', type: 'file', accept: '.json,.gz,.json.gz', disabled: busy,
+              ref: fileInput,
+              style: { maxWidth: '100%' },
+              onChange: (e) => { setBackupFile(e.target.files?.[0] || null); setDshBanner(null); setRestoreResult(null); setError(null); },
+            })
           ),
 
           // Toolbar (migrate mode)
@@ -600,7 +749,7 @@ window.__ModuleLoader__.load({
               h('button', {
                 type: 'button',
                 disabled: loading || migrating,
-                onClick: doScan,
+                onClick: refreshList,
                 style: {
                   padding: '5px 10px',
                   borderRadius: '8px',
@@ -628,15 +777,20 @@ window.__ModuleLoader__.load({
             },
           },
             h('div', { style: { display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap', fontSize: '12px', color: 'var(--dsw-alias-label-secondary, #6b7280)' } },
-              dshData && h('span', null, `当前 DSH：${dshData.summary.workspaceCount} 个工作区 · ${dshData.summary.totalSessions} 条会话（含归档 ${dshData.summary.archivedSessions}）`),
+              dshData && h('span', null, `${dshData.summary.workspaceCount} 个工作区 · ${dshData.summary.totalSessions} 条会话${dshIncludeArchived ? `（含 ${dshData.summary.archivedSessions} 条已归档）` : `（不含 ${dshData.summary.archivedSessions} 条已归档）`}`),
               h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px', cursor: 'pointer' } },
                 h('input', {
                   type: 'checkbox',
                   checked: dshIncludeArchived,
                   disabled: dshLoading || dshBusy,
-                  onChange: (e) => setDshIncludeArchived(e.target.checked),
+                  onChange: (e) => {
+                    setDshData(null);
+                    setDshIncludeArchived(e.target.checked);
+                    setError(null);
+                    setDshBanner(null);
+                  },
                 }),
-                '包含已归档会话'
+                '包含已归档会话（可手动选择）'
               )
             ),
             h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' } },
@@ -652,29 +806,28 @@ window.__ModuleLoader__.load({
                 onClick: () => setDshSelected(new Set()),
                 style: { padding: '5px 10px', borderRadius: '8px', border: '1px solid var(--dsw-alias-border-l2, #d1d5db)', background: 'transparent', color: 'var(--dsw-alias-label-primary, inherit)', fontSize: '12px', cursor: 'pointer' },
               }, '取消全选'),
-              h('label', {
-                style: { padding: '5px 10px', borderRadius: '8px', border: '1px solid var(--dsw-alias-brand-primary, #2563eb)', color: 'var(--dsw-alias-brand-primary, #2563eb)', fontSize: '12px', cursor: dshBusy ? 'not-allowed' : 'pointer', fontWeight: 500 },
-              },
-                '导入备份包 (.json.gz)',
-                h('input', {
-                  type: 'file',
-                  accept: '.json,.gz,.json.gz',
-                  disabled: dshBusy,
-                  style: { display: 'none' },
-                  onChange: (e) => { const f = e.target.files?.[0]; e.target.value = ''; if (f) handleDshImportFile(f); },
-                })
-              ),
               h('button', {
                 type: 'button',
                 disabled: dshLoading || dshBusy,
-                onClick: () => doScanDsh(dshIncludeArchived),
+                onClick: refreshList,
                 style: { padding: '5px 10px', borderRadius: '8px', border: '1px solid var(--dsw-alias-border-l2, #d1d5db)', background: 'transparent', color: 'var(--dsw-alias-label-primary, inherit)', fontSize: '12px', cursor: 'pointer' },
               }, dshLoading ? '读取中…' : '刷新')
             )
           ),
 
           // Status banners
+          progress && h('div', { style: { display: 'grid', gap: '6px', padding: '12px 20px', fontSize: '13px' } },
+            h('div', { role: 'status' }, `${STAGE_LABELS[progress.stage] || '正在处理'}…`),
+            h('progress', {
+              'aria-label': STAGE_LABELS[progress.stage] || '处理进度',
+              ...(progress.total > 0 ? { value: progress.completed, max: progress.total } : {}),
+              style: { width: '100%' },
+            }),
+            progress.total > 0 && h('span', null, `已处理 ${progress.completed} / ${progress.total}`),
+            busy && h('span', { style: { color: 'var(--dsw-alias-label-secondary, #6b7280)' } }, '操作完成前不能切换或关闭向导')
+          ),
           error && h('div', {
+            role: 'alert',
             style: {
               margin: '12px 20px 0',
               padding: '10px 12px',
@@ -694,18 +847,28 @@ window.__ModuleLoader__.load({
               color: 'var(--dsw-alias-state-success-primary, #059669)',
               fontSize: '13px',
             },
-          }, `迁移完成：成功 ${result.importedCount} 条，跳过 ${result.skippedCount} 条，失败 ${result.failedCount} 条。侧边栏已即时生效，无需重启。`),
+          }, `迁移完成：成功 ${result.importedCount} 条，跳过 ${result.skippedCount} 条，失败 ${result.failedCount} 条`),
 
-          mode === 'dsh-export' && dshBanner && h('div', {
+          (mode === 'dsh-export' || mode === 'dsh-import') && dshBanner && h('div', {
+            role: 'status',
             style: {
               margin: '12px 20px 0',
               padding: '10px 12px',
               borderRadius: '8px',
-              background: 'rgba(16, 185, 129, 0.12)',
-              color: 'var(--dsw-alias-state-success-primary, #059669)',
+              background: restoreResult?.summary.failedCount ? 'rgba(239, 68, 68, 0.12)' : 'var(--dsw-alias-bg-layer-1, transparent)',
+              color: restoreResult?.summary.failedCount ? 'var(--dsw-alias-state-error-primary, #dc2626)' : 'var(--dsw-alias-label-primary, inherit)',
               fontSize: '13px',
             },
           }, dshBanner),
+          mode === 'dsh-import' && (restoreResult?.failed.length > 0 || restoreResult?.skipped.length > 0) && h('details', {
+            style: { margin: '8px 20px', overflowY: 'auto', overflowWrap: 'anywhere', fontSize: '13px' },
+          },
+            h('summary', null, '查看跳过和失败的会话'),
+            h('ul', null,
+              ...restoreResult.failed.map((item, i) => h('li', { key: `failed-${i}` }, `失败 · ${item.title || item.sourceSessionId}：${item.error}`)),
+              ...restoreResult.skipped.map((item, i) => h('li', { key: `skipped-${i}` }, `跳过 · ${item.title || item.sourceSessionId}：${item.reason}`))
+            )
+          ),
 
           // Body list (dsh-export mode)
           mode === 'dsh-export' && h('div', {
@@ -718,8 +881,7 @@ window.__ModuleLoader__.load({
               gap: '10px',
             },
           },
-            dshLoading && !dshData && h('div', { style: { textAlign: 'center', padding: '40px 0', color: 'var(--dsw-alias-label-secondary, #6b7280)' } }, '正在读取当前 DSH 工作区与会话清单…'),
-            !dshLoading && (dshData?.workspaces || []).length === 0 && h('div', { style: { textAlign: 'center', padding: '40px 0', color: 'var(--dsw-alias-label-secondary, #6b7280)' } }, '当前 DSH 暂无可导出的工作区或会话。'),
+            dshData && dshData.workspaces.length === 0 && h('div', { style: { textAlign: 'center', padding: '40px 0', color: 'var(--dsw-alias-label-secondary, #6b7280)' } }, '没有符合当前筛选条件的会话'),
             ...(dshData?.workspaces || []).map((ws) => {
               const isExpanded = dshExpanded.has(ws.id);
               const selectable = (ws.sessions || []).filter((s) => s.readable);
@@ -730,14 +892,13 @@ window.__ModuleLoader__.load({
                 style: { border: '1px solid var(--dsw-alias-border-l1, #e5e7eb)', borderRadius: '10px', background: 'var(--dsw-alias-bg-layer-1, transparent)' },
               },
                 h('div', {
-                  style: { display: 'flex', alignItems: 'center', gap: '10px', padding: '12px 14px', cursor: 'pointer' },
-                  onClick: () => toggleDshExpand(ws.id),
+                  style: { display: 'flex', alignItems: 'center', gap: '10px', padding: '12px 14px' },
                 },
                   h('input', {
                     type: 'checkbox',
+                    'aria-label': `选择工作区「${ws.title}」的会话`,
                     checked: allChecked,
                     disabled: selectable.length === 0 || dshBusy,
-                    onClick: (e) => e.stopPropagation(),
                     onChange: () => toggleDshWorkspace(ws),
                   }),
                   h('div', { style: { flex: 1, minWidth: 0 } },
@@ -748,7 +909,12 @@ window.__ModuleLoader__.load({
                     ),
                     h('div', { style: { fontSize: '12px', color: 'var(--dsw-alias-label-secondary, #6b7280)', marginTop: '3px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, ws.primaryPath || '（无主目录）')
                   ),
-                  h('div', { style: { fontSize: '12px', color: 'var(--dsw-alias-label-secondary, #6b7280)', whiteSpace: 'nowrap' } }, `${(ws.sessions || []).length} 条会话 ${isExpanded ? '▾' : '▸'}`)
+                  h('button', {
+                    type: 'button', 'aria-label': `${isExpanded ? '收起' : '展开'}「${ws.title}」的会话`, 'aria-expanded': isExpanded,
+                    onClick: () => toggleDshExpand(ws.id),
+                    style: { fontSize: '12px', color: 'var(--dsw-alias-label-secondary, #6b7280)', whiteSpace: 'nowrap',
+                      background: 'transparent', border: 'none', cursor: 'pointer' },
+                  }, `${(ws.sessions || []).length} 条会话 ${isExpanded ? '▾' : '▸'}`)
                 ),
                 isExpanded && h('div', {
                   style: { borderTop: '1px solid var(--dsw-alias-border-l1, #e5e7eb)', padding: '6px 14px 10px 36px', display: 'flex', flexDirection: 'column', gap: '6px' },
@@ -787,7 +953,7 @@ window.__ModuleLoader__.load({
             },
           },
             loading && !scanData && h('div', { style: { textAlign: 'center', padding: '40px 0', color: 'var(--dsw-alias-label-secondary, #6b7280)' } }, '正在只读扫描本机 Codex 与 Claude Code 会话…'),
-            !loading && filteredWorkspaces.length === 0 && h('div', { style: { textAlign: 'center', padding: '40px 0', color: 'var(--dsw-alias-label-secondary, #6b7280)' } }, '未发现可迁移的会话。'),
+            !loading && scanData && filteredWorkspaces.length === 0 && h('div', { style: { textAlign: 'center', padding: '40px 0', color: 'var(--dsw-alias-label-secondary, #6b7280)' } }, '未发现可迁移的会话'),
             ...filteredWorkspaces.map((ws) => {
               const isExpanded = expandedWs.has(ws.key);
               const selectable = ws.dirExists ? ws.sessions.filter((s) => !s.alreadyImported) : [];
@@ -884,18 +1050,21 @@ window.__ModuleLoader__.load({
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'space-between',
+              flexWrap: 'wrap',
+              gap: '8px',
               padding: '14px 20px',
               borderTop: '1px solid var(--dsw-alias-border-l1, #e5e7eb)',
               background: 'var(--dsw-alias-bg-layer-1, rgba(0,0,0,0.02))',
             },
           },
             h('div', { style: { fontSize: '12px', color: 'var(--dsw-alias-label-secondary, #6b7280)' } },
-              mode === 'migrate' ? `已勾选 ${selectedKeys.size} 条待迁移会话` : `已勾选 ${dshSelected.size} 条 DSH 会话（含工作区与关联目录）`),
-            h('div', { style: { display: 'flex', gap: '10px' } },
+              mode === 'migrate' ? `已勾选 ${selectedKeys.size} 条待迁移会话`
+                : mode === 'dsh-export' ? `已勾选 ${dshSelected.size} 条 DSH 会话` : null),
+            h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '10px' } },
               h('button', {
                 type: 'button',
                 disabled: migrating || dshBusy,
-                onClick: () => setModalOpen(false),
+                onClick: closeModal,
                 style: {
                   padding: '7px 14px',
                   borderRadius: '8px',
@@ -909,7 +1078,7 @@ window.__ModuleLoader__.load({
               mode === 'migrate'
                 ? h('button', {
                     type: 'button',
-                    disabled: selectedKeys.size === 0 || migrating,
+                    disabled: selectedKeys.size === 0 || migrating || loading,
                     onClick: handleMigrate,
                     style: {
                       padding: '7px 18px', borderRadius: '8px', border: 'none',
@@ -918,9 +1087,9 @@ window.__ModuleLoader__.load({
                       cursor: selectedKeys.size === 0 || migrating ? 'not-allowed' : 'pointer',
                     },
                   }, migrating ? '正在迁移…' : `开始迁移 (${selectedKeys.size})`)
-                : h('button', {
+                : mode === 'dsh-export' ? h('button', {
                     type: 'button',
-                    disabled: dshSelected.size === 0 || dshBusy,
+                    disabled: !dshData || dshSelected.size === 0 || dshBusy || dshLoading,
                     onClick: handleDshExport,
                     style: {
                       padding: '7px 18px', borderRadius: '8px', border: 'none',
@@ -928,7 +1097,16 @@ window.__ModuleLoader__.load({
                       color: '#ffffff', fontSize: '13px', fontWeight: 500,
                       cursor: dshSelected.size === 0 || dshBusy ? 'not-allowed' : 'pointer',
                     },
-                  }, dshBusy ? '正在导出…' : `导出选中备份包 (${dshSelected.size})`)
+                  }, dshBusy ? '正在导出…' : `导出备份 (${dshSelected.size})`)
+                : mode === 'dsh-import' && h('button', {
+                    type: 'button', disabled: !backupFile || busy, onClick: handleDshImport,
+                    style: {
+                      padding: '7px 18px', borderRadius: '8px', border: 'none',
+                      background: backupFile && !busy ? 'var(--dsw-alias-brand-primary, #2563eb)' : 'var(--dsw-alias-state-idle-primary, #9ca3af)',
+                      color: '#fff', fontSize: '13px', fontWeight: 500,
+                      cursor: backupFile && !busy ? 'pointer' : 'not-allowed',
+                    },
+                  }, busy ? '正在导入…' : '开始导入')
             )
           )
         )

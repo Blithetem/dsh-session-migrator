@@ -133,8 +133,10 @@ export async function runMigration(deps, request = {}) {
     codexDir,
     claudeDir,
     signal,
+    onProgress,
   } = request;
 
+  onProgress?.('scanSources');
   const scan = await scanAllSources({ workspaceRegistry, stateScopeKey, statePath, codexDir, claudeDir });
   const state = await loadMigratorState(statePath, workspaceRegistry);
 
@@ -153,9 +155,15 @@ export async function runMigration(deps, request = {}) {
     workspacesTouched: [],
   };
   const touchedWsIds = new Set();
+  const groups = scan.workspaces.map((wsItem) => ({
+    wsItem,
+    selectedSessions: wsItem.sessions.filter((s) => migrateAll || wantedKeys.has(s.importKey)),
+  }));
+  const total = groups.reduce((count, group) => count + group.selectedSessions.length, 0);
+  const reportSessions = () => onProgress?.('migrateSessions', results.imported.length + results.skipped.length + results.failed.length, total);
+  reportSessions();
 
-  for (const wsItem of scan.workspaces) {
-    const selectedSessions = wsItem.sessions.filter((s) => migrateAll || wantedKeys.has(s.importKey));
+  for (const { wsItem, selectedSessions } of groups) {
     if (selectedSessions.length === 0) continue;
 
     if (!wsItem.dirExists) {
@@ -168,6 +176,7 @@ export async function runMigration(deps, request = {}) {
           reason: `目录不存在（${wsItem.originalPrimaryPath || wsItem.primaryPath}），已跳过并保留原会话`,
         });
       }
+      reportSessions();
       continue;
     }
 
@@ -187,6 +196,7 @@ export async function runMigration(deps, request = {}) {
       }
       toImport.push(s);
     }
+    reportSessions();
     if (toImport.length === 0) continue;
 
     const ensured = await ensureWorkspaceWithLinkedDirs(workspaceRegistry, wsItem, logger);
@@ -200,6 +210,7 @@ export async function runMigration(deps, request = {}) {
           reason: ensured.reason,
         });
       }
+      reportSessions();
       continue;
     }
 
@@ -265,6 +276,8 @@ export async function runMigration(deps, request = {}) {
           title: s.title,
           reason: err?.message || String(err),
         });
+      } finally {
+        reportSessions();
       }
     }
   }
