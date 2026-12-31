@@ -30,7 +30,10 @@ async function readSessionLog(sessionData, sessionPersistence, sessionId) {
   if (sessionData && typeof sessionData.open === 'function') {
     const data = await sessionData.open(sessionId, { mode: 'read' });
     const header = structuredClone(data.header);
-    const events = Array.isArray(data.events) ? structuredClone(data.events) : [];
+    const rawEvents = typeof data.snapshotEvents === 'function'
+      ? data.snapshotEvents()
+      : (Array.isArray(data.events) ? data.events : []);
+    const events = structuredClone(Array.from(rawEvents));
     return { header, events };
   }
   if (sessionPersistence && typeof sessionPersistence.open === 'function') {
@@ -385,16 +388,13 @@ export async function importDshBackup({ workspaceRegistry, sessionData, agents, 
       const events = structuredClone(sess.events || []);
       if (idMap.size > 0) remapAttachmentIds(events, idMap);
       const header = {
-        ...(sess.header || {}),
-        type: 'session',
         version: sess.header?.version || SESSION_FORMAT_VERSION,
         id: newSessionId,
-        cwd: wsEntry.canonicalPath,
         createdAt: sess.header?.createdAt || Date.now(),
+        cwd: wsEntry.canonicalPath,
         isSeeded: false,
-        delegationDepth: sess.header?.delegationDepth ?? 0,
       };
-      const data = await sessionData.create(header, { seed: { events } });
+      const data = await sessionData.create(header, { seed: events });
       const handle = await agents.createFromData(data);
       try {
         await handle.dispose();
